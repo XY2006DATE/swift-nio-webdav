@@ -11,6 +11,22 @@
 
 两个库都不依赖 Foundation。
 
+## 通过 Swift Package Manager 安装
+
+在 Xcode 的 File → Add Package Dependencies 中输入 `https://github.com/XY2006DATE/swift-nio-webdav.git`，版本从 `0.1.0` 开始，选择 `NIOWebDAVAsync`。
+
+使用 `Package.swift` 时，在包的 `dependencies` 数组中添加以下依赖。
+
+```swift
+.package(url: "https://github.com/XY2006DATE/swift-nio-webdav.git", from: "0.1.0")
+```
+
+在应用 target 的 `dependencies` 数组中引用客户端库。
+
+```swift
+.product(name: "NIOWebDAVAsync", package: "swift-nio-webdav")
+```
+
 ## 快速上手（WebDAVClient）
 
 ```swift
@@ -53,7 +69,7 @@ try await WebDAVClient.withClient(config) { client in
 
 - 先不带密码请求，再按服务器的要求选择方式：优先 Digest（MD5、SHA-256），其次 Basic。之后的请求会主动带上认证信息。也支持 `.bearer(token)`。
 - **Basic 加上 `http://` 等于明文传密码**，请尽量用 `https://`。
-- 只有 GET、PROPFIND 这类只读请求会跟随重定向，而且只限同一台服务器，以免把密码发给别人。
+- 客户端只为 GET、PROPFIND 等只读请求跟随重定向。新地址必须使用相同的协议、主机和端口，且位于配置的 WebDAV 根目录内。
 
 ### 流式上传
 

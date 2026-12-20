@@ -239,7 +239,11 @@ public struct WebDAVResponse: Sendable {
     public func requireSuccess() throws -> WebDAVResponse {
         guard self.isSuccess else { throw NIOWebDAVError.unsuccessfulStatus(self) }
         if self.status == .multiStatus {
-            let failures = try self.multistatus().responses.filter { !$0.isSuccess }
+            let responses = try self.multistatus().responses
+            guard !responses.isEmpty, responses.allSatisfy({ $0.status != nil || !$0.propertyStatuses.isEmpty }) else {
+                throw NIOWebDAVError.unexpectedResponse(self, reason: "missing operation status in multistatus")
+            }
+            let failures = responses.filter { !$0.isSuccess }
             guard failures.isEmpty else { throw NIOWebDAVError.multistatusFailure(self, failures: failures) }
         }
         return self

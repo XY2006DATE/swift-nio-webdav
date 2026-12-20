@@ -130,6 +130,7 @@ public final class WebDAVClient: Sendable {
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) throws {
         let url = configuration.url
+        try url.validate()
         var tls: (context: NIOSSLContext, hostname: String?)?
         if url.isSecure {
             tls = (
@@ -241,32 +242,74 @@ public final class WebDAVClient: Sendable {
         let url = self.configuration.url
         let target = try url.target(for: path, isDirectory: true)
         let response = try await self.send(.propfind(target, depth: .one, .properties(WebDAVItem.propertyNames)))
-        let entries = try response.multistatus().responses.map {
-            (response: $0, segments: WebDAVServerURL.segments(ofReference: $0.href))
+        guard let requested = WebDAVServerURL.decodedSegments(target) else {
+            throw NIOWebDAVError.invalidPath(path)
+        }
+        let entries = try response.multistatus().responses.compactMap { entry -> ListingEntry? in
+            ListingEntry(response: entry, requested: requested)
         }
 
-        // Find the directory itself. Behind a proxy that rewrites paths the hrefs differ from what was
-        // requested; then it is the collection with the shortest path.
-        let requested = WebDAVServerURL.segments(ofReference: target)
-        let isRewritten = !entries.contains { $0.segments == requested }
-        guard
-            let own = isRewritten
-                ? entries.filter({ $0.response.isCollection }).min(by: { $0.segments.count < $1.segments.count })
-                : entries.first(where: { $0.segments == requested })
-        else { throw NIOWebDAVError.unexpectedResponse(response, reason: "the directory is missing from its listing") }
-        if let status = own.response.status, !(200..<300).contains(status.code) {
-            throw NIOWebDAVError.unsuccessfulStatus(WebDAVResponse(status: status))
+        // Some reverse proxies rewrite the whole path, and some servers omit the collection
+        // itself. Do not mistake the first subdirectory for the collection in the latter case.
+        let own: ListingEntry?
+        if let exact = entries.first(where: { $0.segments == requested }) {
+            own = exact
+        } else if entries.contains(where: { $0.isChild(of: requested) }) {
+            own = nil
+        } else {
+            let directories = entries.filter { $0.response.isCollection }
+            guard let root = directories.min(by: { $0.segments.count < $1.segments.count }),
+                directories.allSatisfy({ $0.segments.starts(with: root.segments) })
+            else {
+                throw NIOWebDAVError.unexpectedResponse(response, reason: "the directory is missing from its listing")
+            }
+            own = root
         }
-        guard own.response.isCollection else {
-            throw NIOWebDAVError.unexpectedResponse(response, reason: "not a directory")
+        if let own {
+            if let status = own.response.status, !(200..<300).contains(status.code) {
+                throw NIOWebDAVError.unsuccessfulStatus(WebDAVResponse(status: status))
+            }
+            guard own.response.isCollection else {
+                throw NIOWebDAVError.unexpectedResponse(response, reason: "not a directory")
+            }
         }
 
+        // Only the immediate child name is trusted. Never use a server-provided path as a
+        // subsequent request target, including when a reverse proxy has rewritten the hrefs.
+        let parent = own?.segments ?? requested
+        var seen = Set<[UInt8]>()
         return entries.compactMap { entry in
-            guard entry.segments != own.segments, let name = entry.segments.last,
-                entry.response.status.map({ (200..<300).contains($0.code) }) ?? true
+            guard entry.isChild(of: parent), let name = entry.segments.last,
+                entry.origin == nil || entry.origin == (own?.origin ?? url.origin.lowercased()),
+                entry.response.status.map({ (200..<300).contains($0.code) }) ?? true,
+                seen.insert(Array(name.utf8)).inserted
             else { return nil }
-            let relative = isRewritten ? nil : url.relativePath(ofHref: entry.response.href)
-            return WebDAVItem(entry.response, path: relative ?? "\(path)/\(name)")
+            return WebDAVItem(entry.response, path: "\(path)/\(name)")
+        }
+    }
+
+    private struct ListingEntry {
+        let response: WebDAVMultistatus.Response
+        let segments: [String]
+        let origin: String?
+
+        init?(response: WebDAVMultistatus.Response, requested: [String]) {
+            let href = response.href
+            guard !href.hasPrefix("//") else { return nil }
+            let path = WebDAVPath.path(ofReference: href)
+            guard let components = WebDAVServerURL.decodedSegments(path) else { return nil }
+            if !href.hasPrefix("/"), path.hasPrefix("/") {
+                guard let url = try? WebDAVServerURL(href) else { return nil }
+                self.origin = url.origin.lowercased()
+            } else {
+                self.origin = nil
+            }
+            self.response = response
+            self.segments = path.hasPrefix("/") ? components : requested + components
+        }
+
+        func isChild(of parent: [String]) -> Bool {
+            self.segments.count == parent.count + 1 && self.segments.starts(with: parent)
         }
     }
 
@@ -420,7 +463,15 @@ public final class WebDAVClient: Sendable {
     /// Throws ``NIOWebDAVError/ErrorType/bodyTooLarge`` if it exceeds
     /// ``Configuration/maximumBufferedBodySize``. Use ``download(_:offset:ifMatch:isolation:chunkHandler:)`` for large files.
     public func download(_ path: String) async throws -> ByteBuffer {
-        try await self.send(.get(self.requestTarget(for: path))).requireSuccess().body
+        let limit = self.configuration.maximumBufferedBodySize
+        var result = ByteBuffer()
+        try await self.download(path) { chunk in
+            guard result.readableBytes + chunk.readableBytes <= limit else {
+                throw NIOWebDAVError.bodyTooLarge(limit: limit)
+            }
+            result.writeImmutableBuffer(chunk)
+        }
+        return result
     }
 
     /// Download a file, passing each chunk to `chunkHandler` as it arrives.
@@ -458,20 +509,40 @@ public final class WebDAVClient: Sendable {
                         )
                     )
                 }
-                if offset > 0 {
-                    let range = head.headers.first(name: "Content-Range")?.lowercased() ?? ""
-                    guard head.status == .partialContent, range.hasPrefix("bytes \(offset)-") else {
-                        throw NIOWebDAVError.unexpectedResponse(
-                            WebDAVResponse(status: head.status, headers: head.headers),
-                            reason: "the server did not return the requested range"
-                        )
-                    }
+                let remaining = offset > 0 ? Self.rangeLength(head, offset: offset) : nil
+                guard offset == 0 ? head.status == .ok : remaining != nil else {
+                    throw NIOWebDAVError.unexpectedResponse(
+                        WebDAVResponse(status: head.status, headers: head.headers),
+                        reason: "the server did not return the requested file or range"
+                    )
                 }
+                var received: UInt64 = 0
                 while let chunk = try await connection.nextBodyChunk() {
+                    received += UInt64(chunk.readableBytes)
+                    if let remaining, received > remaining {
+                        throw NIOWebDAVError.bodyLengthMismatch(expected: remaining, actual: received)
+                    }
                     try await chunkHandler(chunk)
+                }
+                if let remaining, received != remaining {
+                    throw NIOWebDAVError.bodyLengthMismatch(expected: remaining, actual: received)
                 }
             }
         )
+    }
+
+    /// An open-ended range must start at the resume offset and run through the end of the file.
+    private static func rangeLength(_ head: HTTPResponseHead, offset: UInt64) -> UInt64? {
+        guard head.status == .partialContent, let range = head.headers.first(name: "Content-Range")?.lowercased(),
+            range.hasPrefix("bytes \(offset)-")
+        else { return nil }
+        let fields = range.dropFirst("bytes \(offset)-".count).split(separator: "/", omittingEmptySubsequences: false)
+        guard fields.count == 2, let end = UInt64(fields[0]), end >= offset,
+            fields[1] == "*" || (end < UInt64.max && UInt64(fields[1]) == end + 1)
+        else { return nil }
+        let length = end - offset + 1
+        if let declared = head.headers.first(name: "Content-Length"), UInt64(declared) != length { return nil }
+        return length
     }
 
     // MARK: - Uploads
@@ -598,7 +669,7 @@ public final class WebDAVClient: Sendable {
         switch body {
         case .none: expectsContinue = false
         case .replayable(let length): expectsContinue = length > 256 * 1024
-        case .stream: expectsContinue = true
+        case .stream(let length): expectsContinue = length != 0
         }
         var wasChallenged = false
         var challenges = 0
@@ -613,7 +684,8 @@ public final class WebDAVClient: Sendable {
             do {
                 outcome = try await withTaskCancellationHandler(
                     operation: {
-                        try await self.exchange(
+                        try Task.checkCancellation()
+                        return try await self.exchange(
                             request,
                             authorization: authorization,
                             body: body,
@@ -646,6 +718,7 @@ public final class WebDAVClient: Sendable {
                 throw nothingSent ? NIOWebDAVError.connectionClosed : error
             }
             await self.pool.release(connection)
+            try Task.checkCancellation()
 
             switch outcome {
             case .finished(let result):
@@ -660,7 +733,6 @@ public final class WebDAVClient: Sendable {
             case .expectationFailed:
                 expectsContinue = false
             }
-            try Task.checkCancellation()
         }
     }
 
@@ -696,7 +768,15 @@ public final class WebDAVClient: Sendable {
         if expectsContinue {
             // Older servers ignore Expect, so do not wait for long.
             let part = try await connection.nextPart(within: self.configuration.continueTimeout)
-            if case .head(let head) = part, head.status.code >= 200 { responseHead = head }
+            if case .head(let head) = part, head.status.code >= 200 {
+                guard head.status.code >= 300 else {
+                    throw NIOWebDAVError.unexpectedResponse(
+                        WebDAVResponse(status: head.status, headers: head.headers),
+                        reason: "upload accepted before the body was sent"
+                    )
+                }
+                responseHead = head
+            }
         }
         if responseHead == nil {
             if hasBody {
@@ -754,9 +834,7 @@ public final class WebDAVClient: Sendable {
         guard [301, 302, 307, 308].contains(response.status.code),
             let location = response.headers.first(name: "Location")
         else { return nil }
-        if location.hasPrefix("/") && !location.hasPrefix("//") { return location }
-        guard let url = try? WebDAVServerURL(location), url.origin == self.configuration.url.origin else { return nil }
-        return WebDAVPath.path(ofReference: location)
+        return self.configuration.url.redirectTarget(location)
     }
 
     private static func isReadOnly(_ method: HTTPMethod) -> Bool {

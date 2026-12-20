@@ -176,6 +176,60 @@ final class TransportTests: XCTestCase {
         }
     }
 
+    func testCancellationDoesNotDrainBufferedResponse() async throws {
+        try await self.withServer { connection, _ in
+            while try await connection.readHead() != nil { try await connection.send(Self.ok) }
+        } configure: {
+            $0.maximumConnections = 1
+        } _: { client in
+            let task = Task {
+                try await client.download("f") { _ in withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            let result = await task.result
+            XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+            let next = try await client.download("g")
+            XCTAssertEqual(String(buffer: next), "ok")
+            await assertFails(.clientClosed) {
+                try await client.download("h") { _ in await client.close() }
+            }
+        }
+    }
+
+    func testResumeChecksRangeEndAndBodyLength() async throws {
+        for range in ["2-4/10", "2-4/5", "2-0/5", "2-invalid", "2-4/*"] {
+            try await self.withServer { connection, _ in
+                _ = try await connection.readHead()
+                try await connection.send(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(range)\r\nContent-Length: 2\r\n\r\nok"
+                )
+            } _: { client in
+                await assertFails(.unexpectedResponse) {
+                    try await client.download("f", offset: 2) { _ in XCTFail("invalid bytes delivered") }
+                }
+            }
+        }
+        try await self.withServer { connection, _ in
+            _ = try await connection.readHead()
+            try await connection.send(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\n"
+                    + "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+            )
+        } _: { client in
+            await assertFails(.bodyLengthMismatch) { try await client.download("f", offset: 2) { _ in } }
+        }
+    }
+
+    func testUploadCannotSucceedBeforeSendingData() async throws {
+        try await self.withServer { connection, _ in
+            _ = try await connection.readHead()
+            try await connection.send("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+        } _: { client in
+            await assertFails(.unexpectedResponse) {
+                try await client.upload(to: "file", length: 5) { _ in XCTFail("server already replied") }
+            }
+        }
+    }
+
     func testDownloadAppliesBackpressure() async throws {
         let sent = NIOLockedValueBox(0)
         try await self.withServer { connection, _ in
@@ -312,6 +366,68 @@ final class TransportTests: XCTestCase {
         }
     }
 
+    func testRedirectsCannotLeaveBaseDirectory() async throws {
+        for target in ["/dav-other/f", "/dav/%2e%2e/file", "/dav/..%2ffile", "//elsewhere.test/dav"] {
+            try await self.withServer { connection, _ in
+                while let head = try await connection.readHead() {
+                    XCTAssertTrue(head.hasPrefix("GET /dav/file "))
+                    try await connection.send(
+                        "HTTP/1.1 302 Found\r\nLocation: \(target)\r\nContent-Length: 0\r\n\r\n"
+                    )
+                }
+            } configure: {
+                $0.url.path = "/dav/"
+                $0.credentials = .bearer("test-token")
+            } _: { client in
+                await assertFails(.unsuccessfulStatus, status: .found) { try await client.download("file") }
+            }
+        }
+    }
+
+    func testListingOnlyReturnsDistinctImmediateChildren() async throws {
+        let hrefs = [
+            "/dav/a/", "/dav/a/%E4%BD%A0%20x", "100%25.txt", "/dav/a/ok/", "/dav/a/ok/",
+            "/dav/sibling", "/dav/a/ok/child", "/dav/a/..", "/dav/a/%2e%2E", "/dav/a%2Ffake",
+            "/dav/a/b%2Fc", "/dav/a/%5Cescape", "/dav/a/%00", "http://other.test/dav/a/other",
+        ]
+        let entries = hrefs.map { href in
+            let type = href.hasSuffix("/") ? "<collection/>" : ""
+            return "<response><href>\(href)</href><propstat><prop><resourcetype>\(type)</resourcetype></prop>"
+                + "<status>HTTP/1.1 200 OK</status></propstat></response>"
+        }
+        for omitSelf in [false, true] {
+            let xml = "<multistatus xmlns='DAV:'>" + entries.dropFirst(omitSelf ? 1 : 0).joined() + "</multistatus>"
+            try await self.withServer { connection, _ in
+                _ = try await connection.readHead()
+                try await connection.send(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: \(xml.utf8.count)\r\n\r\n\(xml)"
+                )
+            } configure: {
+                $0.url.path = "/dav"
+            } _: { client in
+                let items = try await client.list("/a/")
+                XCTAssertEqual(items.map(\.path), ["a/你 x", "a/100%.txt", "a/ok/"])
+                XCTAssertEqual(try client.requestTarget(for: items[0].path), "/dav/a/%E4%BD%A0%20x")
+            }
+        }
+    }
+
+    func testMissingMultistatusIsNotASuccessfulChange() async throws {
+        for entry in ["", "<response><href>/item</href></response>"] {
+            let xml = "<multistatus xmlns='DAV:'>\(entry)</multistatus>"
+            try await self.withServer { connection, _ in
+                while try await connection.readHead() != nil {
+                    try await connection.send(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Length: \(xml.utf8.count)\r\n\r\n\(xml)"
+                    )
+                }
+            } _: { client in
+                await assertFails(.unexpectedResponse) { try await client.delete("item") }
+                await assertFails(.unexpectedResponse) { try await client.move("item", to: "new") }
+            }
+        }
+    }
+
     /// A reverse proxy can serve a directory under another path without rewriting the hrefs.
     func testListingWithRewrittenPaths() async throws {
         func entry(_ href: String, _ type: String) -> String {
@@ -379,8 +495,17 @@ final class AuthenticationTests: XCTestCase {
         XCTAssertEqual(try url.target(for: ""), "/a%20b/%E4%BD%A0/")
         XCTAssertEqual(try WebDAVServerURL("http://[::1]:80").authority, "[::1]")
         XCTAssertEqual(try WebDAVServerURL("HTTP://h").path, "/")
+        XCTAssertEqual(url.redirectTarget("https://H.EXAMPLE:8443/a%20b/你/dir/"), "/a%20b/%E4%BD%A0/dir/")
+        XCTAssertEqual(url.redirectTarget("/a%20b/你/?q=1#frag"), "/a%20b/%E4%BD%A0/?q=1")
+        XCTAssertNil(url.redirectTarget("http://h.example:8443/a%20b/你/file"))
+        XCTAssertNil(url.redirectTarget("https://h.example:8443/a%20b/你/%2e%2e/file"))
+        XCTAssertNil(url.redirectTarget("https://h.example:8443/other"))
+        XCTAssertThrowsError(try WebDAVClient(.init(url: .init(isSecure: false, host: "h", path: "/x/../"))))
+        XCTAssertThrowsError(try url.target(for: "x\\..\\file"))
         for text in [
             "", "h", "ftp://h", "http://", "http://u:secret@h/", "http://h:99999/", "http://h:x/", "http://[::1",
+            "http://h:0/", "http://h:/", "http://h/a/../x", "https://h/a/%2E%2e", "https://h/a%2Fb",
+            "http://h:bad/?secret", "http://h/a%5Cb", "http://h/a%00b",
         ] {
             XCTAssertThrowsError(try WebDAVServerURL(text), text) { XCTAssertFalse("\($0)".contains("secret")) }
         }

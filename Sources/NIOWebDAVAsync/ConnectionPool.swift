@@ -33,6 +33,7 @@ final class ConnectionPool: Sendable {
     private struct State {
         var idle: [HTTPConnection] = []
         var leased: [ObjectIdentifier: HTTPConnection] = [:]
+        var connecting: [UInt64: EventLoopPromise<HTTPConnection>] = [:]
         /// How many more operations may hold a connection.
         var permits: Int
         var waiters: [(id: UInt64, continuation: CheckedContinuation<Void, any Error>)] = []
@@ -57,7 +58,9 @@ final class ConnectionPool: Sendable {
     func checkout(fresh: Bool) async throws -> (connection: HTTPConnection, isReused: Bool) {
         try await self.acquirePermit()
         do {
-            let idle = self.state.withLockedValue { state -> HTTPConnection? in
+            try Task.checkCancellation()
+            let idle = try self.state.withLockedValue { state -> HTTPConnection? in
+                if state.isClosed { throw NIOWebDAVError.clientClosed }
                 // The most recently used one is the least likely to be closed by the server.
                 guard let connection = state.idle.popLast() else { return nil }
                 if !fresh { state.leased[connection.id] = connection }
@@ -100,14 +103,16 @@ final class ConnectionPool: Sendable {
 
     /// Close all connections. Outstanding requests fail.
     func close() async {
-        let (connections, waiters) = self.state.withLockedValue { state in
+        let (connections, connecting, waiters) = self.state.withLockedValue { state in
             state.isClosed = true
             defer {
                 state.idle = []
+                state.connecting = [:]
                 state.waiters = []
             }
-            return (state.idle + state.leased.values, state.waiters)
+            return (state.idle + state.leased.values, state.connecting.values, state.waiters)
         }
+        for promise in connecting { promise.fail(NIOWebDAVError.clientClosed) }
         for waiter in waiters { waiter.continuation.resume(throwing: NIOWebDAVError.clientClosed) }
         for connection in connections { connection.close(NIOWebDAVError.clientClosed) }
         for connection in connections { try? await connection.channel.closeFuture.get() }
@@ -160,8 +165,14 @@ final class ConnectionPool: Sendable {
     private func connect() async throws -> HTTPConnection {
         let settings = self.settings
         let loop = self.group.next()
-        let promise = loop.makePromise(of: HTTPConnection.self)
-        ClientBootstrap(group: loop)
+        let (id, promise) = try self.state.withLockedValue { state in
+            if state.isClosed { throw NIOWebDAVError.clientClosed }
+            state.nextWaiterID += 1
+            let promise = loop.makePromise(of: HTTPConnection.self)
+            state.connecting[state.nextWaiterID] = promise
+            return (state.nextWaiterID, promise)
+        }
+        let attempt = ClientBootstrap(group: loop)
             .connectTimeout(settings.connectTimeout)
             .channelOption(.socketOption(.so_keepalive), value: 1)
             .channelInitializer { channel in
@@ -192,14 +203,20 @@ final class ConnectionPool: Sendable {
                     timeout: settings.responseTimeout
                 )
             }
-            .cascade(to: promise)
+        // Keep the actual connect future separate from the caller's cancellable wait. If
+        // cancellation wins, a later TCP success still needs to close its channel.
+        attempt.whenComplete { result in
+            if let waiting = self.state.withLockedValue({ $0.connecting.removeValue(forKey: id) }) {
+                waiting.completeWith(result)
+            } else if case .success(let connection) = result {
+                connection.close(CancellationError())
+            }
+        }
 
         return try await withTaskCancellationHandler {
             try await promise.futureResult.get()
         } onCancel: {
-            // An attempt to connect cannot be stopped, so do not wait for it, and close what it opens.
-            promise.futureResult.whenSuccess { $0.close(CancellationError()) }
-            promise.fail(CancellationError())
+            self.state.withLockedValue { $0.connecting.removeValue(forKey: id) }?.fail(CancellationError())
         }
     }
 }

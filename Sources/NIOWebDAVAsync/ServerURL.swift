@@ -49,23 +49,37 @@ public struct WebDAVServerURL: Hashable, Sendable, CustomStringConvertible {
         var port = Substring()
         if authority.hasPrefix("["), let end = authority.firstIndex(of: "]") {
             self.host = String(authority[authority.index(after: authority.startIndex)..<end])
+            guard self.host.contains(":") else { throw NIOWebDAVError.invalidPath("invalid IPv6 address") }
             port = authority[authority.index(after: end)...]
         } else {
             self.host = String(authority.prefix { $0 != ":" })
             port = authority.dropFirst(self.host.count)
         }
         self.port = self.isSecure ? 443 : 80
-        if port.count > 1 {
-            guard port.hasPrefix(":"), let number = UInt16(port.dropFirst()) else {
-                throw NIOWebDAVError.invalidPath("invalid port in \(text)")
-            }
+        if !port.isEmpty {
+            guard port.hasPrefix(":"), port.dropFirst().utf8.allSatisfy({ (48...57).contains($0) }),
+                let number = UInt16(port.dropFirst()), number > 0
+            else { throw NIOWebDAVError.invalidPath("invalid port") }
             self.port = Int(number)
         }
-        guard !self.host.isEmpty, !self.host.contains(where: { $0.isWhitespace }) else {
-            throw NIOWebDAVError.invalidPath("invalid host in \(text)")
+        let encoded = String(rest.dropFirst(authority.count).prefix { $0 != "?" && $0 != "#" })
+        guard let base = Self.decodedSegments(encoded) else {
+            throw NIOWebDAVError.invalidPath("invalid base path")
         }
-        self.path = WebDAVPath.decode(rest.dropFirst(authority.count).prefix { $0 != "?" && $0 != "#" })
-        if self.path.isEmpty { self.path = "/" }
+        self.path = "/" + base.joined(separator: "/") + (!base.isEmpty && encoded.hasSuffix("/") ? "/" : "")
+        try self.validate()
+    }
+
+    // A URL constructed from individual fields is mutable. Validate again at the client boundary.
+    func validate() throws {
+        guard (1...65535).contains(self.port), !self.host.isEmpty,
+            !self.host.utf8.contains(where: { $0 <= 32 || $0 == 127 || "/\\?#@[]".utf8.contains($0) }),
+            !self.host.contains(where: { $0.isWhitespace }),
+            !self.host.contains(":") || self.isIPAddress
+        else { throw NIOWebDAVError.invalidPath("invalid host or port") }
+        guard self.segments.allSatisfy(Self.isSafeSegment) else {
+            throw NIOWebDAVError.invalidPath("invalid base path")
+        }
     }
 
     /// The value of the `Host` header.
@@ -83,15 +97,29 @@ public struct WebDAVServerURL: Hashable, Sendable, CustomStringConvertible {
         self.origin + (self.path.hasPrefix("/") ? "" : "/") + WebDAVPath.encode(self.path)
     }
 
-    private var segments: [Substring] { self.path.split(separator: "/") }
+    private var segments: [String] { Self.split(self.path) }
+
+    private static func split(_ path: String) -> [String] {
+        path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static func isSafeSegment(_ name: String) -> Bool {
+        name != "." && name != ".." && !name.utf8.contains { $0 < 32 || $0 == 127 || $0 == 47 || $0 == 92 }
+    }
+
+    // Split before decoding. Encoded slashes must not turn one href into a different path.
+    static func decodedSegments(_ path: String) -> [String]? {
+        let segments = Self.split(path).map { WebDAVPath.decode($0) }
+        return segments.allSatisfy(Self.isSafeSegment) ? segments : nil
+    }
 
     /// The request target for a path relative to the base directory.
     ///
     /// - parameter isDirectory: Add a trailing slash. Otherwise there is one only if `path` has one.
     func target(for path: String, isDirectory: Bool = false) throws -> String {
-        let segments = path.split(separator: "/")
+        let segments = Self.split(path)
         // Servers resolve these, so they could lead out of the base directory.
-        guard !segments.contains(where: { $0 == "." || $0 == ".." }), !path.utf8.contains(0) else {
+        guard segments.allSatisfy(Self.isSafeSegment) else {
             throw NIOWebDAVError.invalidPath(path)
         }
         let all = self.segments + segments
@@ -100,16 +128,23 @@ public struct WebDAVServerURL: Hashable, Sendable, CustomStringConvertible {
         return "/" + WebDAVPath.encode(all.joined(separator: "/")) + (hasSlash ? "/" : "")
     }
 
-    /// The path of an href relative to the base directory, or `nil` if it is outside.
-    func relativePath(ofHref href: String) -> String? {
-        let segments = Self.segments(ofReference: href)
-        let base = self.segments.map(String.init)
-        guard segments.starts(with: base) else { return nil }
-        return segments.dropFirst(base.count).joined(separator: "/")
-    }
-
-    /// The decoded components of the path of a URL or absolute path.
-    static func segments(ofReference reference: String) -> [String] {
-        WebDAVPath.path(ofReference: reference).split(separator: "/").map { WebDAVPath.decode($0) }
+    /// Redirects may retain credentials only within this origin and its configured base path.
+    func redirectTarget(_ location: String) -> String? {
+        guard !location.hasPrefix("//") else { return nil }
+        if !location.hasPrefix("/") {
+            guard let other = try? WebDAVServerURL(location),
+                self.isSecure == other.isSecure, self.port == other.port,
+                self.host.lowercased() == other.host.lowercased()
+            else { return nil }
+        }
+        let encoded = WebDAVPath.path(ofReference: location)
+        guard encoded.hasPrefix("/"), !encoded.hasPrefix("//"),
+            let path = Self.decodedSegments(encoded),
+            path.starts(with: self.segments, by: { $0.utf8.elementsEqual($1.utf8) })
+        else { return nil }
+        let query = location.prefix { $0 != "#" }.drop { $0 != "?" }
+        return "/" + WebDAVPath.encode(path.joined(separator: "/"))
+            + (!path.isEmpty && encoded.hasSuffix("/") ? "/" : "")
+            + query
     }
 }

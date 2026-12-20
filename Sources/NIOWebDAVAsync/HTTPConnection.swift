@@ -156,6 +156,11 @@ final class HTTPConnectionHandler: ChannelDuplexHandler {
 
     /// Fail whatever is outstanding and close the connection.
     func fail(_ error: any Error) {
+        // A deliberate cancellation must not drain an already buffered successful response.
+        if error is CancellationError || (error as? NIOWebDAVError)?.type == .clientClosed {
+            self.parts.removeAll()
+            self.failure = error
+        }
         if self.failure == nil { self.failure = error }
         self.idleTimeout?.cancel()
         self.idleTimeout = nil
@@ -291,6 +296,7 @@ struct HTTPConnection: Sendable {
     }
 
     func nextPart() async throws -> HTTPClientResponsePart {
+        try Task.checkCancellation()
         let part = try await self.channel.eventLoop.flatSubmit {
             self.handler.value.nextPart(timeout: self.timeout, failsOnTimeout: true)
         }.get()
